@@ -119,6 +119,22 @@ cd gnm
 pip install -e ".[all]"
 ```
 
+## Generate a Random Blender Head
+
+`generate_gnm_head_glb.py` samples a GNM Head identity, creates a skinned
+armature and 68 OpenXR-named shape keys, and exports them together as a GLB.
+It writes glTF 2.0 directly, so Blender is not required to generate the file.
+Run it from the installed GNM Python environment:
+
+```bash
+python generate_gnm_head_glb.py --gender female --ethnicity asian --seed 42 \
+  --output random_head.glb
+```
+
+The semantic sampler's demographic classes reflect the training data and are
+not a comprehensive representation of human diversity. The generated GLB uses
+the GNM mesh and rig; other avatars require their own compatible shape keys.
+
 ## Citation
 If you use any part of the GNM Ecosystem in your work, please consider citing
 the corresponding package. Relevant bibtex entries are listed below as well as
