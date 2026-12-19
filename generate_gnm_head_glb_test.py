@@ -13,6 +13,19 @@ import generate_gnm_head_glb
 
 class GlbWriterTest(unittest.TestCase):
 
+  def test_identity_predictions_use_median(self):
+    predictions = np.asarray([
+        [0.0, 2.0],
+        [0.2, 3.0],
+        [99.0, 4.0],
+    ], dtype=np.float32)
+
+    identity = generate_gnm_head_glb._aggregate_identity_predictions(
+        predictions
+    )
+
+    np.testing.assert_allclose(identity, [0.2, 3.0])
+
   def test_writes_morph_target_and_skinned_armature(self):
     vertices = np.asarray([
         [0.0, 0.0, 0.0],

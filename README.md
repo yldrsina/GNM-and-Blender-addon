@@ -119,21 +119,50 @@ cd gnm
 pip install -e ".[all]"
 ```
 
-## Generate a Random Blender Head
+## Generate a GNM Head GLB
 
-`generate_gnm_head_glb.py` samples a GNM Head identity, creates a skinned
-armature and 68 OpenXR-named shape keys, and exports them together as a GLB.
-It writes glTF 2.0 directly, so Blender is not required to generate the file.
-Run it from the installed GNM Python environment:
+`generate_gnm_head_glb.py` can either sample a random identity or estimate a
+head identity from a photo or video. It exports a skinned GNM mesh with 68
+OpenXR-named shape keys directly as glTF 2.0; Blender is not required.
+
+For image or video input, install the prediction dependencies (the released
+GMR checkpoint is downloaded on first use):
+
+```bash
+pip install -e ".[predict]"
+```
+
+Random identity:
 
 ```bash
 python generate_gnm_head_glb.py --gender female --ethnicity asian --seed 42 \
   --output random_head.glb
 ```
 
+Estimate identity from one image:
+
+```bash
+python generate_gnm_head_glb.py --input portrait.jpg --output fitted_head.glb
+```
+
+Estimate a shared identity from a video (or a directory of images of the same
+person):
+
+```bash
+python generate_gnm_head_glb.py --input person.mp4 --max-frames 120 \
+  --output fitted_head.glb
+```
+
+The video path tracks one face and combines its GMR identity estimates using a
+component-wise median. The default processes at most the first 120 frames.
+This exports a neutral head with the estimated identity, not a video
+animation. The image/video estimate comes from GNM Mesh Regressor (GMR); use
+the GNM Fitter examples for optimization-based fitting.
+
 The semantic sampler's demographic classes reflect the training data and are
-not a comprehensive representation of human diversity. The generated GLB uses
-the GNM mesh and rig; other avatars require their own compatible shape keys.
+not a comprehensive representation of human diversity. In random mode, those
+classes select the sampling distribution. The generated GLB uses the GNM mesh
+and rig; other avatars require their own compatible shape keys.
 
 ## Citation
 If you use any part of the GNM Ecosystem in your work, please consider citing

@@ -169,6 +169,19 @@ def _joint_influences(
   return order, ordered_weights
 
 
+def _aggregate_identity_predictions(
+    identity_predictions: np.ndarray,
+) -> np.ndarray:
+  predictions = np.asarray(identity_predictions, dtype=np.float32)
+  if predictions.ndim != 2 or predictions.shape[0] == 0:
+    raise ValueError(
+        'Identity predictions must have shape (frames, identity_dim).'
+    )
+  if not np.isfinite(predictions).all():
+    raise ValueError('Identity predictions contain non-finite values.')
+  return np.median(predictions, axis=0).astype(np.float32)
+
+
 def _write_glb(
     output_path: Path,
     *,
@@ -383,9 +396,17 @@ def _write_glb(
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser = argparse.ArgumentParser(
       description=(
-          'Generate a random GNM Head with 68 OpenXR-named shape keys, a '
-          'skinned armature, and export it as a GLB without Blender.'
+          'Generate a random or image/video-fitted GNM Head with 68 OpenXR '
+          'shape keys and a skinned armature, then export it as a GLB.'
       )
+  )
+  parser.add_argument(
+      '--input',
+      type=Path,
+      help=(
+          'Optional RGB image, video, or directory of images of the same '
+          'person. Omit to sample a random identity.'
+      ),
   )
   parser.add_argument(
       '--output',
@@ -397,26 +418,147 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
       '--gender',
       choices=('female', 'male'),
       default='female',
-      help='Identity sampler gender class (default: female).',
+      help='Random identity gender class (used only without --input).',
   )
   parser.add_argument(
       '--ethnicity',
       choices=_ETHNICITIES,
       default='white',
-      help='Identity sampler ethnicity class (default: white).',
+      help='Random identity ethnicity class (used only without --input).',
   )
   parser.add_argument(
       '--seed',
       type=int,
-      help='Optional random seed for a reproducible identity.',
+      help='Optional seed for a reproducible random identity.',
+  )
+  parser.add_argument(
+      '--max-frames',
+      type=int,
+      default=120,
+      help='Maximum video frames or images to use (default: 120).',
+  )
+  parser.add_argument(
+      '--landmark-preset',
+      choices=('edge_xxs', 'vit_large'),
+      default='edge_xxs',
+      help='Face detector model size (default: edge_xxs).',
   )
   return parser.parse_args(argv)
+
+
+def _predict_identity_from_input(
+    input_path: Path,
+    *,
+    max_frames: int,
+    landmark_preset: str,
+) -> np.ndarray:
+  from gnm.prediction.fitter import sample_data_loader
+  from gnm.prediction.fitter.scenarios import scenario
+  from gnm.prediction.models import catalog
+  from gnm.prediction.predictors import gmr
+  from gnm.prediction.predictors import landmarks
+  from gnm.prediction.predictors.core import camera
+  from gnm.prediction.predictors.detectors import iterative_detector
+  from gnm.prediction.predictors.detectors import sliding_window_detector
+  from gnm.prediction.predictors.trackers import landmark_tracker
+  from gnm.shape import gnm_numpy
+
+  sample = sample_data_loader.load_sample(
+      input_path,
+      max_frames=max_frames,
+  )
+  if sample.scenario not in (
+      scenario.Scenario.SINGLE_PERSON_IMAGE,
+      scenario.Scenario.SINGLE_PERSON_IMAGES,
+      scenario.Scenario.SINGLE_PERSON_VIDEO,
+  ):
+    raise ValueError(
+        'Input must be one image, a same-person image directory, or one video.'
+    )
+
+  print('Loading GNM face detector and mesh regressor...')
+  landmark_model = landmarks.LandmarkModel.from_remote(
+      version=gnm_numpy.GNMMajorVersion.V4,
+      variant=gnm_numpy.GNMVariant.HEAD,
+      preset=catalog.LandmarkModelPreset(landmark_preset),
+  )
+  gmr_model = gmr.GMRModel.from_remote(
+      version=gnm_numpy.GNMMajorVersion.V4,
+      variant=gnm_numpy.GNMVariant.HEAD,
+      preset=catalog.GMRModelPreset.VIT_LARGE,
+      signature='inference_with_camera_to_image',
+  )
+
+  frames = np.asarray(sample.images, dtype=np.uint8)
+  if sample.scenario is scenario.Scenario.SINGLE_PERSON_IMAGE:
+    frames = frames[None, ...]
+
+  if sample.scenario is scenario.Scenario.SINGLE_PERSON_VIDEO:
+    tracker = landmark_tracker.LandmarkTracker(
+        model=landmark_model,
+        detector=sliding_window_detector.SlidingWindowDetector(
+            model=landmark_model
+        ),
+        verbose=True,
+    )
+    tubes = tracker.track_in_video(frames)
+    if not tubes:
+      raise ValueError('No face was tracked in the input video.')
+    boxes = tubes[0].boxes
+    tracked = [
+        (frame_index, box)
+        for frame_index, box in enumerate(boxes)
+        if box is not None
+    ]
+    if not tracked:
+      raise ValueError('No face was tracked in the input video.')
+    input_frames = [frames[frame_index] for frame_index, _ in tracked]
+    rois = [gmr_model.roi_from_box(box) for _, box in tracked]
+  else:
+    detector = iterative_detector.IterativeDetector(model=landmark_model)
+    input_frames = []
+    rois = []
+    for frame_index, image in enumerate(frames):
+      boxes = detector.predict_from_image(image)
+      if not boxes:
+        print(f'No face detected in image {frame_index}; skipping it.')
+        continue
+      input_frames.append(image)
+      rois.append(gmr_model.roi_from_box(boxes[0]))
+    if not input_frames:
+      raise ValueError('No face was detected in the supplied image input.')
+
+  identity_predictions = []
+  batch_size = 8
+  for start in range(0, len(input_frames), batch_size):
+    frame_batch = input_frames[start : start + batch_size]
+    roi_batch = rois[start : start + batch_size]
+    image_sizes = [
+        (int(image.shape[1]), int(image.shape[0])) for image in frame_batch
+    ]
+    intrinsics = camera.PinholeIntrinsics.from_image_sizes(image_sizes)
+    prediction = gmr_model.predict_from_rois(
+        frame_batch,
+        roi_batch,
+        camera_to_image=intrinsics.crop(roi_batch),
+    )
+    identity_predictions.append(prediction.identity)
+  identity = _aggregate_identity_predictions(
+      np.concatenate(identity_predictions, axis=0)
+  )
+  print(
+      f'Estimated one shared identity from {len(input_frames)} '
+      'face observation(s).'
+  )
+  return identity
 
 
 def main(argv: list[str] | None = None) -> None:
   args = _parse_args(argv)
   if args.output.suffix.lower() != '.glb':
     raise ValueError(f'Output path must end in .glb: {args.output}')
+  if args.max_frames <= 0:
+    raise ValueError(f'--max-frames must be positive, got {args.max_frames}.')
 
   from gnm import gnm_specs
   from gnm.shape import gnm_numpy
@@ -443,15 +585,22 @@ def main(argv: list[str] | None = None) -> None:
   if len(set(shape_key_names)) != len(shape_key_names):
     raise ValueError('OpenXR expression names must be unique.')
 
-  rng = np.random.default_rng(args.seed)
-  identity = semantic_sampler.IdentitySampler().sample_identity(
-      semantic_sampler.Gender[args.gender.upper()],
-      semantic_sampler.Ethnicity[args.ethnicity.upper()],
-      rng=rng,
-  )[0]
+  if args.input is not None:
+    identity = _predict_identity_from_input(
+        args.input,
+        max_frames=args.max_frames,
+        landmark_preset=args.landmark_preset,
+    )
+  else:
+    rng = np.random.default_rng(args.seed)
+    identity = semantic_sampler.IdentitySampler().sample_identity(
+        semantic_sampler.Gender[args.gender.upper()],
+        semantic_sampler.Ethnicity[args.ethnicity.upper()],
+        rng=rng,
+    )[0]
   if identity.shape != (head.identity_dim,):
     raise ValueError(
-        'The semantic identity sampler output does not match the GNM Head '
+        'The generated identity vector does not match the GNM Head '
         f'identity dimension: expected {head.identity_dim}, got '
         f'{identity.shape}.'
     )
