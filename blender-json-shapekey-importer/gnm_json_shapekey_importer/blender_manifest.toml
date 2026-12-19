@@ -1,0 +1,9 @@
+schema_version = "1.0.0"
+id = "gnm_json_shapekey_importer"
+version = "1.4.0"
+name = "GNM JSON Shape Key Animation Importer"
+tagline = "Import GNM JSON face animation onto existing shape keys"
+maintainer = "Google GNM contributors"
+type = "add-on"
+blender_version_min = "5.2.1"
+license = ["SPDX:Apache-2.0"]
